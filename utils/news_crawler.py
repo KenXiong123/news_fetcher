@@ -40,12 +40,13 @@ xpaths = {
 }
 
 
-def get_latest_news(net, top=80, show_content=False):
+def get_latest_news(net, top=80, show_content=False, **kwargs):
     """
     获取即时财经新闻（新浪、搜狐、新华网）
     :param net: string，指定网站名
-    :param top: 数值，显示最新消息的条数，默认为80条
+    :param top: 数值，显示最新消息的条数，默认为80条；在None的情况下表示不限条数
     :param show_content: 是否显示新闻内容，默认False
+    :param kwargs: 传递给具体站点抓取函数的额外参数
     :return: DataFrame
         title: 新闻标题
         time: 发布时间
@@ -54,12 +55,13 @@ def get_latest_news(net, top=80, show_content=False):
     """
     assert net in nets, '参数1(net)错误！应为' + '、'.join(nets) + '中的一个！'
     most_top_num = most_top[net]
-    if top > most_top_num:
+    if top is not None and top > most_top_num:
         print('top>{}，将获取{}条即时财经新闻'.format(most_top_num, most_top_num))
         top = most_top_num
     latest_news_function = latest_news_functions[net]
     template_url = template_urls[net]
-    df = eval('{}(\'{}\',{},{})'.format(latest_news_function, template_url, top, show_content))
+    func = globals()[latest_news_function]
+    df = func(template_url, top, show_content, **kwargs)
     return df
 
 
@@ -139,17 +141,24 @@ def get_sohu_latest_news(template_url, top=80, show_content=False):
         print(e)
 
 
-def get_xinhuanet_latest_news(template_url, top=80, show_content=False):
-    """获取新华网即时财经新闻"""
+def get_xinhuanet_latest_news(template_url, top=80, show_content=False, start_time=None):
+    """
+    获取新华网即时财经新闻
+    :param start_time: string，格式为'%Y-%m-%d %H:%M'，用于指定起始时间；传入后将跳过晚于该时间的新闻
+    """
     try:
-        num = top
+        last_allowed_time = None
+        if start_time:
+            last_allowed_time = datetime.strptime(start_time, '%Y-%m-%d %H:%M')
+        remaining = top
         pgnum = 1
         data = []
-        while num / 200 > 0:
-            cnt = (num - 1) % 200 + 1
+        while True:
+            if remaining == 0:
+                break
+            cnt = 200 if remaining is None else min(remaining, 200)
             url = template_url.format(pgnum, cnt)
             pgnum += 1
-            num -= cnt
             request = urllib.request.Request(url)
             data_str = urllib.request.urlopen(request, timeout=10).read()
             data_str = data_str.decode('utf-8')
@@ -158,14 +167,24 @@ def get_xinhuanet_latest_news(template_url, top=80, show_content=False):
             data_str = json.dumps(data_str)
             data_str = json.loads(data_str)
             data_str = data_str['data']['list']
+            if not data_str:
+                break
             for r in data_str:
                 rt = datetime.strptime(r['PubTime'], '%Y-%m-%d %H:%M:%S')
                 rt_str = datetime.strftime(rt, '%Y-%m-%d %H:%M')
+                if last_allowed_time and rt > last_allowed_time:
+                    continue
                 row = [r['Title'], rt_str, r['LinkUrl']]
                 if show_content:
                     print('downloading %s' % r['LinkUrl'])
                     row.append(latest_content('xinhuanet', r['LinkUrl']))
                 data.append(row)
+                if remaining is not None:
+                    remaining -= 1
+                    if remaining == 0:
+                        break
+            if remaining is not None and remaining == 0:
+                break
         df = pd.DataFrame(data, columns=LATEST_COLS_C if show_content else LATEST_COLS)
         return df
     except Exception as e:
