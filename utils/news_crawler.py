@@ -3,8 +3,7 @@
 import urllib.request
 import json
 import re
-import lxml.html
-from lxml import etree
+from html.parser import HTMLParser
 from random import randint
 from datetime import datetime
 import pandas as pd
@@ -33,11 +32,46 @@ latest_news_functions = {
     'sohu': 'get_sohu_latest_news',
     'xinhuanet': 'get_xinhuanet_latest_news'
 }
-xpaths = {
-    'sina': '//*[@id="artibody"]/p',
-    'sohu': '//*[@id="mp-editor"]/p',
-    'xinhuanet': '//*[@id="p-detail"]/p'
+container_ids = {
+    'sina': ['artibody'],
+    'sohu': ['mp-editor'],
+    'xinhuanet': ['p-detail']
 }
+
+
+class ParagraphExtractor(HTMLParser):
+    """Extract text from paragraph tags under specific container ids."""
+
+    def __init__(self, target_ids):
+        super().__init__()
+        self.target_ids = set(target_ids)
+        self.stack = []
+        self.current_paragraph = None
+        self.paragraphs = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs_dict = dict(attrs)
+        if attrs_dict.get('id') in self.target_ids:
+            self.stack.append(True)
+        elif self.stack and self.stack[-1]:
+            self.stack.append(True)
+        else:
+            self.stack.append(False)
+        if tag == 'p' and self.stack and self.stack[-1]:
+            self.current_paragraph = []
+
+    def handle_data(self, data):
+        if self.current_paragraph is not None:
+            self.current_paragraph.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == 'p' and self.current_paragraph is not None:
+            text = ''.join(self.current_paragraph).strip()
+            if text:
+                self.paragraphs.append(text)
+            self.current_paragraph = None
+        if self.stack:
+            self.stack.pop()
 
 
 def get_latest_news(net, top=80, show_content=False, **kwargs):
@@ -75,12 +109,16 @@ def latest_content(net, url):
     """
     content = ''
     try:
-        html = lxml.html.parse(url, parser=etree.HTMLParser(encoding='utf-8'))
-        res = html.xpath(xpaths[net])
-        p_str_list = [etree.tostring(node).strip().decode('utf-8') for node in res]
-        content = '\n'.join(p_str_list)
-        html_content = lxml.html.fromstring(content)
-        content = html_content.text_content()
+        request = urllib.request.Request(url)
+        with urllib.request.urlopen(request, timeout=10) as response:
+            encoding = response.headers.get_content_charset('utf-8')
+            html = response.read().decode(encoding, errors='ignore')
+        parser = ParagraphExtractor(container_ids.get(net, []))
+        parser.feed(html)
+        if parser.paragraphs:
+            content = '\n'.join(parser.paragraphs)
+        else:
+            content = re.sub(r'<[^>]+>', '', html)
         content = re.sub(r'(\r*\n)+', '\n', content)
     except Exception as e:
         print(e)
@@ -141,18 +179,23 @@ def get_sohu_latest_news(template_url, top=80, show_content=False):
         print(e)
 
 
-def get_xinhuanet_latest_news(template_url, top=80, show_content=False, start_time=None):
+def get_xinhuanet_latest_news(template_url, top=80, show_content=False, start_time=None, min_time=None):
     """
     获取新华网即时财经新闻
-    :param start_time: string，格式为'%Y-%m-%d %H:%M'，用于指定起始时间；传入后将跳过晚于该时间的新闻
+    :param start_time: string，格式为'%Y-%m-%d %H:%M'，用于指定结束时间；传入后将跳过晚于该时间的新闻
+    :param min_time: string，格式为'%Y-%m-%d %H:%M'，用于指定起始时间；传入后将跳过早于该时间的新闻
     """
     try:
         last_allowed_time = None
         if start_time:
             last_allowed_time = datetime.strptime(start_time, '%Y-%m-%d %H:%M')
+        earliest_allowed_time = None
+        if min_time:
+            earliest_allowed_time = datetime.strptime(min_time, '%Y-%m-%d %H:%M')
         remaining = top
         pgnum = 1
         data = []
+        reached_earliest = False
         while True:
             if remaining == 0:
                 break
@@ -174,6 +217,9 @@ def get_xinhuanet_latest_news(template_url, top=80, show_content=False, start_ti
                 rt_str = datetime.strftime(rt, '%Y-%m-%d %H:%M')
                 if last_allowed_time and rt > last_allowed_time:
                     continue
+                if earliest_allowed_time and rt < earliest_allowed_time:
+                    reached_earliest = True
+                    break
                 row = [r['Title'], rt_str, r['LinkUrl']]
                 if show_content:
                     print('downloading %s' % r['LinkUrl'])
@@ -183,6 +229,8 @@ def get_xinhuanet_latest_news(template_url, top=80, show_content=False, start_ti
                     remaining -= 1
                     if remaining == 0:
                         break
+            if reached_earliest:
+                break
             if remaining is not None and remaining == 0:
                 break
         df = pd.DataFrame(data, columns=LATEST_COLS_C if show_content else LATEST_COLS)
